@@ -1,0 +1,23 @@
+{
+  "name": "webrtc-playground",
+  "private": true,
+  "version": "0.0.0",
+  "description": "",
+  "type": "module",
+  "scripts": {
+    "spike1": "vite spike1",
+    "spike2": "vite spike2",
+    "spike3": "cd spike3 && node --watch server.js",
+    "spike4": "cd spike4 && node --watch server.js"
+  },
+  "devDependencies": {
+    "vite": "npm:rolldown-vite@7.2.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Oaz/webrtc-playground.git"
+  },
+  "dependencies": {
+    "ws": "^8.18.3"
+  }
+}

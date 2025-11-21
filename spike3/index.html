@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>P2P WebRTC Chat (Finding peers through HTTP server)</title>
+    <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>🔗 P2P WebRTC Chat (Finding peers through HTTP server)</h1>
+            <div class="status">
+                <span class="status-dot" id="statusDot"></span>
+                <span id="statusText">Disconnected</span>
+            </div>
+        </div>
+
+        <div class="setup-panel" id="setupPanel">
+            <div class="form-group">
+                <label for="username">Your Name:</label>
+                <input type="text" id="username" placeholder="Enter your name">
+            </div>
+            <button id="connectBtn">Connect</button>
+        </div>
+
+        <div class="peers-list" id="peersList" style="display: none;">
+            <h3>Connected Peers:</h3>
+            <div id="peersContainer"></div>
+        </div>
+
+        <div class="messages" id="messages"></div>
+
+        <div class="input-area">
+            <input type="text" id="messageInput" placeholder="Type a message..." disabled>
+            <button id="sendBtn" disabled>Send</button>
+        </div>
+    </div>
+
+    <script>
+        class P2PChat {
+            constructor() {
+                this.serverUrl = '';
+                this.peers = new Map();
+                this.username = '';
+                this.peerId = this.generateId();
+                this.pollInterval = null;
+                this.peersInterval = null;
+                this.setupEventListeners();
+            }
+
+            generateId() {
+                return Math.random().toString(36).substr(2, 9);
+            }
+
+            setupEventListeners() {
+                document.getElementById('connectBtn').addEventListener('click', () => this.connect());
+                document.getElementById('sendBtn').addEventListener('click', () => this.sendMessage());
+                document.getElementById('messageInput').addEventListener('keypress', (e) => {
+                    if (e.key === 'Enter') this.sendMessage();
+                });
+            }
+
+            async connect() {
+                const username = document.getElementById('username').value.trim();
+
+                if (!username) {
+                    alert('Please enter your name');
+                    return;
+                }
+
+                this.username = username;
+                this.serverUrl = window.location.origin;
+                this.updateStatus('connecting', 'Connecting...');
+
+                try {
+                    // Register with server
+                    const response = await fetch(`${this.serverUrl}/register`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            peerId: this.peerId,
+                            username: this.username
+                        })
+                    });
+
+                    if (!response.ok) throw new Error('Registration failed');
+
+                    this.updateStatus('connected', 'Connected');
+                    document.getElementById('setupPanel').classList.add('hidden');
+                    document.getElementById('peersList').style.display = 'block';
+                    document.getElementById('messageInput').disabled = false;
+                    document.getElementById('sendBtn').disabled = false;
+
+                    // Start polling for messages and peers
+                    this.startPolling();
+                    this.startPeersDiscovery();
+
+                } catch (error) {
+                    this.updateStatus('disconnected', 'Connection error');
+                    alert('Could not connect to signaling server: ' + error.message);
+                }
+            }
+
+            startPolling() {
+                this.pollInterval = setInterval(() => this.pollMessages(), 1000);
+            }
+
+            async pollMessages() {
+                try {
+                    const response = await fetch(`${this.serverUrl}/poll?peerId=${this.peerId}`);
+                    const data = await response.json();
+
+                    for (const message of data.messages) {
+                        await this.handleSignalingMessage(message);
+                    }
+                } catch (error) {
+                    console.error('Poll error:', error);
+                }
+            }
+
+            startPeersDiscovery() {
+                this.discoverPeers(); // Initial discovery
+                this.peersInterval = setInterval(() => this.discoverPeers(), 3000);
+            }
+
+            async discoverPeers() {
+                try {
+                    const response = await fetch(`${this.serverUrl}/peers?peerId=${this.peerId}`);
+                    const data = await response.json();
+                    
+                    this.updatePeersList(data.peers);
+
+                    // Connect to new peers
+                    for (const peer of data.peers) {
+                        if (peer.peerId !== this.peerId && !this.peers.has(peer.peerId)) {
+                            await this.createPeerConnection(peer.peerId, peer.username, true);
+                        }
+                    }
+                } catch (error) {
+                    console.error('Discovery error:', error);
+                }
+            }
+
+            async sendSignal(message) {
+                try {
+                    await fetch(`${this.serverUrl}/signal`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            ...message,
+                            fromPeer: this.peerId,
+                            username: this.username
+                        })
+                    });
+                } catch (error) {
+                    console.error('Signal error:', error);
+                }
+            }
+
+            async handleSignalingMessage(message) {
+                switch(message.type) {
+                    case 'offer':
+                        await this.handleOffer(message);
+                        break;
+
+                    case 'answer':
+                        await this.handleAnswer(message);
+                        break;
+
+                    case 'ice-candidate':
+                        await this.handleIceCandidate(message);
+                        break;
+                }
+            }
+
+            async createPeerConnection(peerId, username, initiator) {
+                const config = {
+                    iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+                };
+
+                const pc = new RTCPeerConnection(config);
+                const channel = initiator ? pc.createDataChannel('chat') : null;
+
+                const peerInfo = {
+                    pc: pc,
+                    channel: channel,
+                    username: username
+                };
+
+                this.peers.set(peerId, peerInfo);
+
+                pc.onicecandidate = (event) => {
+                    if (event.candidate) {
+                        this.sendSignal({
+                            type: 'ice-candidate',
+                            candidate: event.candidate,
+                            targetPeer: peerId
+                        });
+                    }
+                };
+
+                pc.ondatachannel = (event) => {
+                    peerInfo.channel = event.channel;
+                    this.setupDataChannel(peerInfo.channel, username);
+                };
+
+                if (channel) {
+                    this.setupDataChannel(channel, username);
+                }
+
+                if (initiator) {
+                    const offer = await pc.createOffer();
+                    await pc.setLocalDescription(offer);
+                    this.sendSignal({
+                        type: 'offer',
+                        offer: offer,
+                        targetPeer: peerId
+                    });
+                }
+            }
+
+            setupDataChannel(channel, username) {
+                channel.onopen = () => {
+                    this.addSystemMessage(`Connected to ${username}`);
+                };
+
+                channel.onmessage = (event) => {
+                    const data = JSON.parse(event.data);
+                    this.addMessage(data.username, data.message, false);
+                };
+
+                channel.onclose = () => {
+                    this.addSystemMessage(`${username} disconnected`);
+                };
+            }
+
+            async handleOffer(message) {
+                const peerInfo = this.peers.get(message.fromPeer) || {};
+                
+                if (!peerInfo.pc) {
+                    await this.createPeerConnection(message.fromPeer, message.username, false);
+                }
+
+                const pc = this.peers.get(message.fromPeer).pc;
+                await pc.setRemoteDescription(new RTCSessionDescription(message.offer));
+                const answer = await pc.createAnswer();
+                await pc.setLocalDescription(answer);
+
+                this.sendSignal({
+                    type: 'answer',
+                    answer: answer,
+                    targetPeer: message.fromPeer
+                });
+            }
+
+            async handleAnswer(message) {
+                const peerInfo = this.peers.get(message.fromPeer);
+                if (peerInfo && peerInfo.pc) {
+                    try {
+                        // Only set remote description if we're in the right state
+                        if (peerInfo.pc.signalingState === 'have-local-offer') {
+                            await peerInfo.pc.setRemoteDescription(new RTCSessionDescription(message.answer));
+                        }
+                    } catch (error) {
+                        console.error('Error setting remote description:', error);
+                    }
+                }
+            }
+
+            async handleIceCandidate(message) {
+                const peerInfo = this.peers.get(message.fromPeer);
+                if (peerInfo && peerInfo.pc) {
+                    try {
+                        // Only add ICE candidate if we have a remote description
+                        if (peerInfo.pc.remoteDescription) {
+                            await peerInfo.pc.addIceCandidate(new RTCIceCandidate(message.candidate));
+                        } else {
+                            // Queue the candidate for later
+                            if (!peerInfo.pendingCandidates) {
+                                peerInfo.pendingCandidates = [];
+                            }
+                            peerInfo.pendingCandidates.push(message.candidate);
+                        }
+                    } catch (error) {
+                        console.error('Error adding ICE candidate:', error);
+                    }
+                }
+            }
+
+            sendMessage() {
+                const input = document.getElementById('messageInput');
+                const message = input.value.trim();
+
+                if (!message) return;
+
+                const data = {
+                    username: this.username,
+                    message: message
+                };
+
+                this.peers.forEach((peerInfo) => {
+                    if (peerInfo.channel && peerInfo.channel.readyState === 'open') {
+                        peerInfo.channel.send(JSON.stringify(data));
+                    }
+                });
+
+                this.addMessage(this.username, message, true);
+                input.value = '';
+            }
+
+            addMessage(username, message, isOwn) {
+                const messagesDiv = document.getElementById('messages');
+                const messageDiv = document.createElement('div');
+                messageDiv.className = `message ${isOwn ? 'own' : ''}`;
+
+                const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                
+                messageDiv.innerHTML = `
+                    <div class="message-header">
+                        <strong>${username}</strong> • ${time}
+                    </div>
+                    <div class="message-content">${this.escapeHtml(message)}</div>
+                `;
+
+                messagesDiv.appendChild(messageDiv);
+                messagesDiv.scrollTop = messagesDiv.scrollHeight;
+            }
+
+            addSystemMessage(message) {
+                const messagesDiv = document.getElementById('messages');
+                const messageDiv = document.createElement('div');
+                messageDiv.style.textAlign = 'center';
+                messageDiv.style.color = '#6b7280';
+                messageDiv.style.fontSize = '12px';
+                messageDiv.style.margin = '10px 0';
+                messageDiv.textContent = message;
+                messagesDiv.appendChild(messageDiv);
+                messagesDiv.scrollTop = messagesDiv.scrollHeight;
+            }
+
+            updatePeersList(peers) {
+                const container = document.getElementById('peersContainer');
+                container.innerHTML = peers
+                    .filter(p => p.peerId !== this.peerId)
+                    .map(p => `<span class="peer">${this.escapeHtml(p.username)}</span>`)
+                    .join('');
+            }
+
+            updateStatus(status, text) {
+                const dot = document.getElementById('statusDot');
+                const statusText = document.getElementById('statusText');
+                dot.className = `status-dot ${status}`;
+                statusText.textContent = text;
+            }
+
+            escapeHtml(text) {
+                const div = document.createElement('div');
+                div.textContent = text;
+                return div.innerHTML;
+            }
+        }
+
+        const chat = new P2PChat();
+    </script>
+</body>
+</html>
